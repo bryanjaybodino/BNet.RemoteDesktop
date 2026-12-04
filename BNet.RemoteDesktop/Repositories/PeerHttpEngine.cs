@@ -1,55 +1,91 @@
-﻿using System;
+﻿using BNet.RemoteDesktop.Controllers;
+using BNet.RemoteDesktop.Models;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using ComTypes = System.Runtime.InteropServices.ComTypes;
-using BNet.RemoteDesktop.Models;
-using BNet.RemoteDesktop.Controllers;
 
 namespace BNet.RemoteDesktop.Repositories
 {
     public class PeerHttpEngine : IDisposable
     {
+        public const int DefaultTcpPort = 7891;
         public readonly int ListenerPort;
         public PeerInfo MyInfo { get; private set; }
         public PeerInfo PeerInfo { get; private set; }
+        public string LastError { get; private set; }
 
         private TcpListener _tcpListener;
         private TcpClient _client;
-        private NetworkStream _netStream;
+        private Stream _netStream;
         private CancellationTokenSource _cts = new CancellationTokenSource();
 
         private volatile int _selectedScreenIndex = 0;
         private bool _hosting;
         private bool _viewing;
-        private long _jpegQuality = 75L;
+        private long _jpegQuality = 65L;
         private double _imageScale = 1.00;
+        private double _smoothedAckMs = 40.0;
+        private int _goodAckStreak = 0;
+        private int _badAckStreak = 0;
 
-        private const int ActiveDelayMs = 15;
+        private const int ActiveDelayMs = 10;
+
+        // ---- Frame flow control (keeps the picture from lagging/freezing on slow links such as Tailscale Funnel) ----
+        private const int MaxFramesInFlight = 3;
+        private const int AckWaitTimeoutMs = 1500;
+        private int _framesInFlight;
+        private volatile bool _peerSendsAcks;
+
+        // ---- Smooth streaming: tile updates + adaptive quality & resolution ----
+        private const int IdleDelayMs = 20;
+        private const long MinJpegQuality = 25L;
+        private const long MaxJpegQuality = 70L;
+        private volatile bool _needKeyframe = true;
+        private readonly ConcurrentQueue<long> _sentTicks = new ConcurrentQueue<long>();
+        private double _baseAckMs = 100000;
+        private Bitmap _canvas;
+        private readonly object _canvasLock = new object();
+
+        /// <summary>Viewer side: raised with a private copy of the up-to-date remote screen (the receiver owns and disposes it).</summary>
+        public event Action<Bitmap> FrameImageReceived;
+
+        // ---- Non-blocking input sending (the UI thread must never wait on the network) ----
+        private const long MinMouseMoveIntervalMs = 16;
+        private readonly object _inputLock = new object();
+        private readonly LinkedList<RemoteInputEvent> _inputQueue = new LinkedList<RemoteInputEvent>();
+        private readonly AutoResetEvent _inputSignal = new AutoResetEvent(false);
+        private Thread _inputThread;
+        private long _lastMouseMoveSentTicks = 0;
 
         // ---- File streaming tuning ----
-        private const int FileChunkSize = 80 * 1024;   // bytes per network chunk
+        private const int FileChunkSize = 80 * 1024;
 
         private readonly SynchronizationContext _ui;
 
         // ---- Clipboard sync (files + text, both directions) ----
         private const int MaxClipboardTextBytes = 16 * 1024 * 1024;
         private volatile bool _stopping;
-        private volatile bool _clipBaseline;        // on connect: remember current clipboard, don't send it
-        private volatile bool _forceClipboardSend;  // "pull" / "push now": send even if unchanged
+        private volatile bool _clipBaseline;
+        private volatile bool _forceClipboardSend;
         private string _lastFileSig = "";
         private string _lastTextSig = "";
 
         // ---- Virtual file clipboard (RDP-style: announce list, stream bytes on paste) ----
-        private const int FileChunksPerYield = 8;       // 8 x 80 KB bursts, then yield so video/input can interleave
+        private const int FileChunksPerYield = 8;
         private const int StreamReadTimeoutSec = 60;
 
         private sealed class OfferEntry
@@ -77,12 +113,10 @@ namespace BNet.RemoteDesktop.Repositories
         private readonly ConcurrentDictionary<int, PendingRead> _pending = new ConcurrentDictionary<int, PendingRead>();
         private int _reqCounter;
 
-        // dedicated STA thread + message loop that owns the virtual clipboard object
         private readonly object _clipStaLock = new object();
         private System.Windows.Forms.Control _clipInvoker;
         private ComTypes.IDataObject _virtualClipObject;
 
-        /// <summary>When true, anything copied on this PC (files, folders, text) is sent to the other PC automatically.</summary>
         public bool AutoSyncClipboard { get; set; } = true;
 
         public event Action<byte[]> FrameReceived;
@@ -91,10 +125,10 @@ namespace BNet.RemoteDesktop.Repositories
 
         public PeerHttpEngine(int port)
         {
-            ListenerPort = port;
+            ListenerPort = port > 0 ? port : DefaultTcpPort;
             _ui = SynchronizationContext.Current;
             var clipThread = new Thread(ClipboardWatchLoop) { IsBackground = true, Name = "ClipboardWatch" };
-            clipThread.SetApartmentState(ApartmentState.STA); // Clipboard API needs STA
+            clipThread.SetApartmentState(ApartmentState.STA);
             clipThread.Start();
             MyInfo = new PeerInfo
             {
@@ -102,7 +136,7 @@ namespace BNet.RemoteDesktop.Repositories
                 AccountName = Environment.UserName,
                 OSVersion = Environment.OSVersion.VersionString,
                 Architecture = Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit",
-                ListenerPort = port
+                ListenerPort = ListenerPort
             };
         }
 
@@ -129,10 +163,25 @@ namespace BNet.RemoteDesktop.Repositories
             StopViewing();
             try { _tcpListener?.Stop(); } catch { }
             try { _client?.Close(); } catch { }
+            lock (_canvasLock)
+            {
+                _canvas?.Dispose();
+                _canvas = null;
+            }
             _cts.Dispose();
         }
 
         public void Dispose() => Stop();
+
+        private static void SendPacket(Stream stream, byte[] packet)
+        {
+            if (stream == null || packet == null || packet.Length == 0) return;
+            lock (stream)
+            {
+                stream.Write(packet, 0, packet.Length);
+                stream.Flush();
+            }
+        }
 
         private async Task AcceptTcpLoop()
         {
@@ -157,7 +206,7 @@ namespace BNet.RemoteDesktop.Repositories
             }
         }
 
-        private async Task HandleHostHandshakeAndReadLoop(NetworkStream stream)
+        private async Task HandleHostHandshakeAndReadLoop(Stream stream)
         {
             try
             {
@@ -172,6 +221,15 @@ namespace BNet.RemoteDesktop.Repositories
                 writer.Flush();
 
                 _clipBaseline = true;
+                Interlocked.Exchange(ref _framesInFlight, 0);
+                _peerSendsAcks = false;
+                _needKeyframe = true;
+                _imageScale = 1.00;
+                _smoothedAckMs = 40.0;
+                _goodAckStreak = 0;
+                _badAckStreak = 0;
+                while (_sentTicks.TryDequeue(out _)) { }
+                _jpegQuality = MaxJpegQuality;
                 PeerConnected?.Invoke(PeerInfo);
 
                 await StartPacketReadLoop(reader, stream);
@@ -190,10 +248,40 @@ namespace BNet.RemoteDesktop.Repositories
         {
             try
             {
+                string targetHost = (peerIp ?? "").Trim();
+                if (string.IsNullOrEmpty(targetHost)) return false;
+
+                if (targetHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                    targetHost = targetHost.Substring(7);
+                else if (targetHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    targetHost = targetHost.Substring(8);
+
+                int slashIdx = targetHost.IndexOf('/');
+                if (slashIdx >= 0) targetHost = targetHost.Substring(0, slashIdx);
+
+                int colonIdx = targetHost.LastIndexOf(':');
+                if (colonIdx > 0 && targetHost.IndexOf(':') == colonIdx && int.TryParse(targetHost.Substring(colonIdx + 1), out int parsedPort))
+                {
+                    targetHost = targetHost.Substring(0, colonIdx);
+                    if (peerPort <= 0 || peerPort == 80) peerPort = parsedPort;
+                }
+
+                int targetPort = peerPort > 0 ? peerPort : DefaultTcpPort;
+
                 _client = new TcpClient();
                 _client.NoDelay = true;
-                await _client.ConnectAsync(peerIp, peerPort);
-                _netStream = _client.GetStream();
+                await _client.ConnectAsync(targetHost, targetPort);
+                Stream connStream = _client.GetStream();
+
+                bool useTls = targetHost.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase)
+                              && (targetPort == 443 || targetPort == 8443 || targetPort == 10000);
+                if (useTls)
+                {
+                    var ssl = new SslStream(connStream, false);
+                    await ssl.AuthenticateAsClientAsync(targetHost, null, SslProtocols.Tls12, true);
+                    connStream = ssl;
+                }
+                _netStream = connStream;
 
                 var reader = new BinaryReader(_netStream, Encoding.UTF8, leaveOpen: true);
                 var writer = new BinaryWriter(_netStream, Encoding.UTF8, leaveOpen: true);
@@ -212,27 +300,74 @@ namespace BNet.RemoteDesktop.Repositories
 
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                LastError = ex.GetType().Name + ": " + ex.Message;
                 TriggerDisconnect();
                 return false;
             }
         }
 
-        private async Task StartPacketReadLoop(BinaryReader reader, NetworkStream stream)
+        private async Task StartPacketReadLoop(BinaryReader reader, Stream stream)
         {
             try
             {
                 while (!_cts.IsCancellationRequested && _client != null && _client.Connected)
                 {
                     byte packetType = reader.ReadByte();
-                    if (packetType == 1) // Frame Packet
+                    if (packetType == 1)
                     {
                         int len = reader.ReadInt32();
+                        if (len < 0 || len > 64 * 1024 * 1024) throw new InvalidDataException("Bad frame length");
                         byte[] frameData = reader.ReadBytes(len);
-                        FrameReceived?.Invoke(frameData);
+                        SendFrameAck(stream);
+                        if (FrameImageReceived != null)
+                        {
+                            try { ApplyFullFrame(frameData); } catch { }
+                        }
+                        else
+                        {
+                            FrameReceived?.Invoke(frameData);
+                        }
                     }
-                    else if (packetType == 2) // Input Packet
+                    else if (packetType == 12)
+                    {
+                        int fw = reader.ReadInt32();
+                        int fh = reader.ReadInt32();
+                        int rx = reader.ReadInt32();
+                        int ry = reader.ReadInt32();
+                        int rw = reader.ReadInt32();
+                        int rh = reader.ReadInt32();
+                        int len = reader.ReadInt32();
+                        if (len < 0 || len > 64 * 1024 * 1024) throw new InvalidDataException("Bad region length");
+                        byte[] regionData = reader.ReadBytes(len);
+                        SendFrameAck(stream);
+                        try { ApplyRegion(fw, fh, rx, ry, rw, rh, regionData); } catch { }
+                    }
+                    else if (packetType == 13) // Tile batch packet: fw, fh, tileCount, [x, y, w, h, len, jpegBytes]...
+                    {
+                        int fw = reader.ReadInt32();
+                        int fh = reader.ReadInt32();
+                        int count = reader.ReadInt32();
+                        if (count < 0 || count > 4096) throw new InvalidDataException("Bad tile count");
+
+                        var tiles = new List<TileUpdate>(count);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int tx = reader.ReadInt32();
+                            int ty = reader.ReadInt32();
+                            int tw = reader.ReadInt32();
+                            int th = reader.ReadInt32();
+                            int tLen = reader.ReadInt32();
+                            if (tLen < 0 || tLen > 16 * 1024 * 1024) throw new InvalidDataException("Bad tile length");
+                            byte[] tBytes = reader.ReadBytes(tLen);
+                            tiles.Add(new TileUpdate { X = tx, Y = ty, W = tw, H = th, Jpeg = tBytes });
+                        }
+
+                        SendFrameAck(stream);
+                        try { ApplyTileBatch(fw, fh, tiles); } catch { }
+                    }
+                    else if (packetType == 2)
                     {
                         int len = reader.ReadInt32();
                         byte[] jsonBytes = reader.ReadBytes(len);
@@ -246,7 +381,6 @@ namespace BNet.RemoteDesktop.Repositories
                     }
                     else if (packetType == 6)
                     {
-                        // Clipboard text from the other PC
                         int len = reader.ReadInt32();
                         if (len < 0 || len > MaxClipboardTextBytes) throw new InvalidDataException("Bad clipboard text length");
                         byte[] textBytes = reader.ReadBytes(len);
@@ -254,7 +388,6 @@ namespace BNet.RemoteDesktop.Repositories
                     }
                     else if (packetType == 8)
                     {
-                        // The other PC copied files: it sends only the list (names/sizes), no data yet
                         int len = reader.ReadInt32();
                         if (len < 0 || len > 256 * 1024 * 1024) throw new InvalidDataException("Bad file list length");
                         byte[] payload = reader.ReadBytes(len);
@@ -262,7 +395,6 @@ namespace BNet.RemoteDesktop.Repositories
                     }
                     else if (packetType == 9)
                     {
-                        // The other PC is pasting and wants bytes of one of our announced files
                         int announceId = reader.ReadInt32();
                         int fileIndex = reader.ReadInt32();
                         long offset = reader.ReadInt64();
@@ -281,9 +413,19 @@ namespace BNet.RemoteDesktop.Repositories
                         byte[] data = len > 0 ? reader.ReadBytes(len) : new byte[0];
                         HandleReadResponse(reqId, status, offset, data, last);
                     }
+                    else if (packetType == 11)
+                    {
+                        _peerSendsAcks = true;
+                        if (Interlocked.Decrement(ref _framesInFlight) < 0)
+                            Interlocked.Exchange(ref _framesInFlight, 0);
+                        if (_sentTicks.TryDequeue(out long sentAt))
+                        {
+                            double ackMs = (System.Diagnostics.Stopwatch.GetTimestamp() - sentAt) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                            AdaptQualityAndScale(ackMs);
+                        }
+                    }
                     else if (packetType == 7)
                     {
-                        // The other PC asked us to send our current clipboard ("pull")
                         _forceClipboardSend = true;
                     }
                 }
@@ -325,9 +467,17 @@ namespace BNet.RemoteDesktop.Repositories
 
         public void StopHosting() => _hosting = false;
 
+        private sealed class TileUpdate
+        {
+            public int X, Y, W, H;
+            public byte[] Jpeg;
+        }
+
         private async Task HostCaptureLoop(CancellationToken ct)
         {
             var compressor = new ImageCompressor();
+            var tracker = new TileDirtyTracker();
+
             while (!ct.IsCancellationRequested && _hosting)
             {
                 List<Bitmap> screens = null;
@@ -339,6 +489,18 @@ namespace BNet.RemoteDesktop.Repositories
                         continue;
                     }
 
+                    if (_peerSendsAcks && Volatile.Read(ref _framesInFlight) >= MaxFramesInFlight)
+                    {
+                        int waited = 0;
+                        while (_peerSendsAcks && Volatile.Read(ref _framesInFlight) >= MaxFramesInFlight
+                               && waited < AckWaitTimeoutMs && _hosting)
+                        {
+                            await Task.Delay(2, ct);
+                            waited += 2;
+                        }
+                        if (waited >= AckWaitTimeoutMs) Interlocked.Exchange(ref _framesInFlight, 0);
+                    }
+
                     screens = await ScreenCaptured.TakeScreenshot(false, _selectedScreenIndex).ConfigureAwait(false);
                     if (screens == null || screens.Count == 0 || screens[0] == null)
                     {
@@ -347,18 +509,89 @@ namespace BNet.RemoteDesktop.Repositories
                     }
 
                     Bitmap bmp = screens[0];
-                    byte[] raw;
-                    using (var ms = await compressor.CompressImage(bmp, _jpegQuality, _imageScale))
-                        raw = ms.ToArray();
+                    double activeScale = _imageScale;
+                    long activeQuality = _jpegQuality;
 
-                    lock (_netStream)
+                    if (_needKeyframe)
                     {
-                        var writer = new BinaryWriter(_netStream, Encoding.UTF8, leaveOpen: true);
-                        writer.Write((byte)1);
-                        writer.Write(raw.Length);
-                        writer.Write(raw);
-                        writer.Flush();
+                        tracker.Reset();
+                        _needKeyframe = false;
                     }
+
+                    List<Rectangle> dirtyTiles;
+                    int changeKind = tracker.DetectTiles(bmp, out dirtyTiles);
+                    if (changeKind == 2)
+                    {
+                        await Task.Delay(IdleDelayMs, ct);
+                        continue;
+                    }
+
+                    var sendStream = _netStream;
+                    if (sendStream == null) continue;
+
+                    byte[] packet;
+                    if (changeKind == 0 || dirtyTiles == null || dirtyTiles.Count == 0 || activeScale < 0.999)
+                    {
+                        using (var ms = await compressor.CompressImage(bmp, activeQuality, activeScale).ConfigureAwait(false))
+                        {
+                            byte[] raw = ms.ToArray();
+                            using (var pktMs = new MemoryStream(5 + raw.Length))
+                            using (var writer = new BinaryWriter(pktMs, Encoding.UTF8, true))
+                            {
+                                writer.Write((byte)1);
+                                writer.Write(raw.Length);
+                                writer.Write(raw);
+                                writer.Flush();
+                                packet = pktMs.ToArray();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var encodedTiles = new List<TileUpdate>(dirtyTiles.Count);
+                        int totalPayloadBytes = 12;
+                        foreach (var tile in dirtyTiles)
+                        {
+                            using (var part = bmp.Clone(tile, bmp.PixelFormat))
+                            using (var ms = await compressor.CompressImage(part, activeQuality, 1.0).ConfigureAwait(false))
+                            {
+                                byte[] raw = ms.ToArray();
+                                encodedTiles.Add(new TileUpdate
+                                {
+                                    X = tile.X,
+                                    Y = tile.Y,
+                                    W = tile.Width,
+                                    H = tile.Height,
+                                    Jpeg = raw
+                                });
+                                totalPayloadBytes += 20 + raw.Length;
+                            }
+                        }
+
+                        using (var pktMs = new MemoryStream(totalPayloadBytes))
+                        using (var writer = new BinaryWriter(pktMs, Encoding.UTF8, true))
+                        {
+                            writer.Write((byte)13);
+                            writer.Write(bmp.Width);
+                            writer.Write(bmp.Height);
+                            writer.Write(encodedTiles.Count);
+                            foreach (var t in encodedTiles)
+                            {
+                                writer.Write(t.X);
+                                writer.Write(t.Y);
+                                writer.Write(t.W);
+                                writer.Write(t.H);
+                                writer.Write(t.Jpeg.Length);
+                                writer.Write(t.Jpeg);
+                            }
+                            writer.Flush();
+                            packet = pktMs.ToArray();
+                        }
+                    }
+
+                    SendPacket(sendStream, packet);
+                    _sentTicks.Enqueue(System.Diagnostics.Stopwatch.GetTimestamp());
+                    Interlocked.Increment(ref _framesInFlight);
 
                     await Task.Delay(ActiveDelayMs, ct);
                 }
@@ -371,26 +604,329 @@ namespace BNet.RemoteDesktop.Repositories
                             try { b?.Dispose(); } catch { }
                 }
             }
+            tracker.Dispose();
+        }
+
+        private void AdaptQualityAndScale(double ackMs)
+        {
+            if (ackMs < _baseAckMs) _baseAckMs = ackMs;
+            _baseAckMs += 0.2;
+
+            _smoothedAckMs = (_smoothedAckMs * 0.75) + (ackMs * 0.25);
+
+            long q = _jpegQuality;
+            if (ackMs > _baseAckMs + 120) q -= 5;
+            else if (ackMs < _baseAckMs + 35) q += 2;
+            _jpegQuality = Math.Max(MinJpegQuality, Math.Min(MaxJpegQuality, q));
+
+            double oldScale = _imageScale;
+            if (_smoothedAckMs > 260 || Volatile.Read(ref _framesInFlight) >= MaxFramesInFlight)
+            {
+                _badAckStreak++;
+                _goodAckStreak = 0;
+                if (_badAckStreak >= 3)
+                {
+                    _badAckStreak = 0;
+                    if (_imageScale > 0.85) _imageScale = 0.85;
+                    else if (_imageScale > 0.70) _imageScale = 0.70;
+                    else if (_imageScale > 0.60) _imageScale = 0.60;
+                }
+            }
+            else if (_smoothedAckMs < 110)
+            {
+                _goodAckStreak++;
+                _badAckStreak = 0;
+                if (_goodAckStreak >= 12)
+                {
+                    _goodAckStreak = 0;
+                    if (_imageScale < 0.70) _imageScale = 0.70;
+                    else if (_imageScale < 0.85) _imageScale = 0.85;
+                    else if (_imageScale < 1.00) _imageScale = 1.00;
+                }
+            }
+            else
+            {
+                _goodAckStreak = 0;
+                _badAckStreak = 0;
+            }
+
+            if (Math.Abs(_imageScale - oldScale) > 0.001)
+                _needKeyframe = true;
+        }
+
+        private static void SendFrameAck(Stream stream)
+        {
+            try
+            {
+                SendPacket(stream, new byte[] { 11 });
+            }
+            catch { }
+        }
+
+        private void ApplyFullFrame(byte[] jpeg)
+        {
+            using (var ms = new MemoryStream(jpeg, 0, jpeg.Length, false, true))
+            using (var img = Image.FromStream(ms))
+            {
+                lock (_canvasLock)
+                {
+                    if (_canvas == null || _canvas.Width != img.Width || _canvas.Height != img.Height)
+                    {
+                        _canvas?.Dispose();
+                        _canvas = new Bitmap(img.Width, img.Height, PixelFormat.Format32bppPArgb);
+                    }
+                    using (var g = Graphics.FromImage(_canvas))
+                    {
+                        g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                        g.DrawImage(img, new Rectangle(0, 0, img.Width, img.Height));
+                    }
+                }
+            }
+            PublishCanvas();
+        }
+
+        private void ApplyRegion(int fw, int fh, int x, int y, int w, int h, byte[] jpeg)
+        {
+            if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > fw || y + h > fh) return;
+
+            using (var ms = new MemoryStream(jpeg, 0, jpeg.Length, false, true))
+            using (var img = Image.FromStream(ms))
+            {
+                lock (_canvasLock)
+                {
+                    if (_canvas == null || _canvas.Width != fw || _canvas.Height != fh) return;
+                    using (var g = Graphics.FromImage(_canvas))
+                    {
+                        g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                        g.DrawImage(img, new Rectangle(x, y, w, h));
+                    }
+                }
+            }
+            PublishCanvas();
+        }
+
+        private void ApplyTileBatch(int fw, int fh, List<TileUpdate> tiles)
+        {
+            if (tiles == null || tiles.Count == 0) return;
+
+            lock (_canvasLock)
+            {
+                if (_canvas == null || _canvas.Width != fw || _canvas.Height != fh) return;
+                using (var g = Graphics.FromImage(_canvas))
+                {
+                    g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                    foreach (var t in tiles)
+                    {
+                        if (t.W <= 0 || t.H <= 0 || t.X < 0 || t.Y < 0 || t.X + t.W > fw || t.Y + t.H > fh) continue;
+                        using (var ms = new MemoryStream(t.Jpeg, 0, t.Jpeg.Length, false, true))
+                        using (var img = Image.FromStream(ms))
+                        {
+                            g.DrawImage(img, new Rectangle(t.X, t.Y, t.W, t.H));
+                        }
+                    }
+                }
+            }
+            PublishCanvas();
+        }
+
+        private void PublishCanvas()
+        {
+            var handler = FrameImageReceived;
+            if (handler == null) return;
+
+            Bitmap copy = null;
+            lock (_canvasLock)
+            {
+                if (_canvas != null)
+                    copy = _canvas.Clone(new Rectangle(0, 0, _canvas.Width, _canvas.Height), _canvas.PixelFormat);
+            }
+            if (copy != null)
+                handler(copy);
+        }
+
+        // Host side: detects changed 64x64 tiles instead of one large bounding box.
+        private sealed class TileDirtyTracker : IDisposable
+        {
+            [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
+            private static extern int memcmp(IntPtr a, IntPtr b, UIntPtr count);
+
+            [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")]
+            private static extern void CopyMemory(IntPtr dst, IntPtr src, UIntPtr count);
+
+            private const int TileSize = 64;
+            private const double FullFrameTileRatio = 0.55;
+
+            private IntPtr _prev = IntPtr.Zero;
+            private long _allocSize;
+            private int _w, _h, _stride;
+
+            public void Reset() { _w = 0; _h = 0; _stride = 0; }
+
+            /// <returns>0 = send whole picture, 1 = send dirty tiles, 2 = nothing changed</returns>
+            public int DetectTiles(Bitmap bmp, out List<Rectangle> dirtyTiles)
+            {
+                dirtyTiles = null;
+                int w = bmp.Width, h = bmp.Height;
+                BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = bd.Stride;
+                    if (stride <= 0) return 0;
+
+                    long size = (long)stride * h;
+                    bool needFull = _prev == IntPtr.Zero || w != _w || h != _h || stride != _stride;
+                    if (needFull)
+                    {
+                        if (_allocSize != size)
+                        {
+                            if (_prev != IntPtr.Zero) Marshal.FreeHGlobal(_prev);
+                            _prev = Marshal.AllocHGlobal(new IntPtr(size));
+                            _allocSize = size;
+                        }
+                        CopyMemory(_prev, bd.Scan0, new UIntPtr((ulong)size));
+                        _w = w; _h = h; _stride = stride;
+                        return 0;
+                    }
+
+                    int cols = (w + TileSize - 1) / TileSize;
+                    int rows = (h + TileSize - 1) / TileSize;
+                    int totalTiles = cols * rows;
+                    var changed = new List<Rectangle>();
+
+                    for (int ty = 0; ty < rows; ty++)
+                    {
+                        int y0 = ty * TileSize;
+                        int th = Math.Min(TileSize, h - y0);
+
+                        for (int tx = 0; tx < cols; tx++)
+                        {
+                            int x0 = tx * TileSize;
+                            int tw = Math.Min(TileSize, w - x0);
+                            int spanBytes = tw * 4;
+
+                            bool tileDiff = false;
+                            for (int y = y0; y < y0 + th; y++)
+                            {
+                                IntPtr curRow = IntPtr.Add(bd.Scan0, y * stride + x0 * 4);
+                                IntPtr oldRow = IntPtr.Add(_prev, y * stride + x0 * 4);
+                                if (memcmp(curRow, oldRow, new UIntPtr((uint)spanBytes)) != 0)
+                                {
+                                    tileDiff = true;
+                                    break;
+                                }
+                            }
+
+                            if (tileDiff)
+                            {
+                                for (int y = y0; y < y0 + th; y++)
+                                {
+                                    IntPtr curRow = IntPtr.Add(bd.Scan0, y * stride + x0 * 4);
+                                    IntPtr oldRow = IntPtr.Add(_prev, y * stride + x0 * 4);
+                                    CopyMemory(oldRow, curRow, new UIntPtr((uint)spanBytes));
+                                }
+                                changed.Add(new Rectangle(x0, y0, tw, th));
+                            }
+                        }
+                    }
+
+                    if (changed.Count == 0) return 2;
+                    if ((double)changed.Count / totalTiles > FullFrameTileRatio) return 0;
+
+                    dirtyTiles = changed;
+                    return 1;
+                }
+                finally
+                {
+                    bmp.UnlockBits(bd);
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_prev != IntPtr.Zero) { Marshal.FreeHGlobal(_prev); _prev = IntPtr.Zero; }
+            }
         }
 
         public void SendInput(RemoteInputEvent e)
         {
             if (e == null || _netStream == null || _client == null || !_client.Connected) return;
-            try
-            {
-                string json = Json.Serialize(e);
-                byte[] data = Encoding.UTF8.GetBytes(json);
 
-                lock (_netStream)
+            lock (_inputLock)
+            {
+                if (e.Type == "mousemove")
                 {
-                    var writer = new BinaryWriter(_netStream, Encoding.UTF8, leaveOpen: true);
-                    writer.Write((byte)2);
-                    writer.Write(data.Length);
-                    writer.Write(data);
-                    writer.Flush();
+                    long nowMs = Environment.TickCount & int.MaxValue;
+                    if (nowMs - _lastMouseMoveSentTicks < MinMouseMoveIntervalMs &&
+                        _inputQueue.Last != null &&
+                        _inputQueue.Last.Value.Type == "mousemove")
+                    {
+                        _inputQueue.Last.Value = e;
+                        return;
+                    }
+
+                    if (_inputQueue.Last != null && _inputQueue.Last.Value.Type == "mousemove")
+                        _inputQueue.Last.Value = e;
+                    else
+                        _inputQueue.AddLast(e);
+                }
+                else
+                {
+                    _inputQueue.AddLast(e);
+                }
+
+                if (_inputThread == null)
+                {
+                    _inputThread = new Thread(InputSendLoop) { IsBackground = true, Name = "InputSender" };
+                    _inputThread.Start();
                 }
             }
-            catch { }
+            _inputSignal.Set();
+        }
+
+        private void InputSendLoop()
+        {
+            while (!_stopping)
+            {
+                _inputSignal.WaitOne(200);
+
+                while (true)
+                {
+                    RemoteInputEvent e = null;
+                    lock (_inputLock)
+                    {
+                        if (_inputQueue.First != null)
+                        {
+                            e = _inputQueue.First.Value;
+                            _inputQueue.RemoveFirst();
+                        }
+                    }
+                    if (e == null) break;
+
+                    var stream = _netStream;
+                    if (stream == null || _client == null || !_client.Connected) continue;
+                    try
+                    {
+                        if (e.Type == "mousemove")
+                            _lastMouseMoveSentTicks = Environment.TickCount & int.MaxValue;
+
+                        string json = Json.Serialize(e);
+                        byte[] data = Encoding.UTF8.GetBytes(json);
+
+                        byte[] packet;
+                        using (var ms = new MemoryStream(5 + data.Length))
+                        using (var writer = new BinaryWriter(ms, Encoding.UTF8, true))
+                        {
+                            writer.Write((byte)2);
+                            writer.Write(data.Length);
+                            writer.Write(data);
+                            writer.Flush();
+                            packet = ms.ToArray();
+                        }
+                        SendPacket(stream, packet);
+                    }
+                    catch { }
+                }
+            }
         }
 
         public void StartViewing() => _viewing = true;
@@ -426,10 +962,6 @@ namespace BNet.RemoteDesktop.Repositories
             ev.Y = physY + (int)Math.Round((double)ev.Y / ev.FrameH * physH);
         }
 
-        /// <summary>
-        /// Offer files/folders (for example dropped on the viewer window) to the other PC.
-        /// They appear on that PC's clipboard as virtual files, ready to paste with Ctrl+V. Nothing is copied until it pastes.
-        /// </summary>
         public bool OfferFilesToPeer(System.Collections.Specialized.StringCollection paths)
         {
             if (paths == null || paths.Count == 0 || _netStream == null || _client == null || !_client.Connected)
@@ -447,36 +979,29 @@ namespace BNet.RemoteDesktop.Repositories
         public async Task UploadFolderAsync(string localFolderPath, string remoteDestFolder = null) => await Task.CompletedTask;
         public async Task<string> DownloadFileAsync(string remoteFilePath, string localDestFolder = null) => await Task.FromResult("");
         public async Task<List<string>> GetRemoteScreenLabelsAsync() => await Task.FromResult(new List<string> { "Screen 1" });
-        public async Task SelectScreenAsync(int screenIndex) => _selectedScreenIndex = screenIndex;
+        public async Task SelectScreenAsync(int screenIndex) { _selectedScreenIndex = screenIndex; _needKeyframe = true; await Task.CompletedTask; }
 
-        /// <summary>Send this PC's current clipboard (files or text) to the other PC right now.</summary>
         public Task<bool> PushClipboardToHostAsync()
         {
             if (_netStream == null || _client == null || !_client.Connected) return Task.FromResult(false);
-            _forceClipboardSend = true; // picked up by the clipboard thread within ~300 ms
+            _forceClipboardSend = true;
             return Task.FromResult(true);
         }
 
-        /// <summary>Ask the other PC to send its current clipboard (files or text) to this PC.</summary>
         public Task PullClipboardFromHostAsync()
         {
             var stream = _netStream;
             if (stream == null || _client == null || !_client.Connected) return Task.CompletedTask;
             try
             {
-                lock (stream)
-                {
-                    var w = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-                    w.Write((byte)7);
-                    w.Flush();
-                }
+                SendPacket(stream, new byte[] { 7 });
             }
             catch { }
             return Task.CompletedTask;
         }
 
         // =====================================================================
-        //  CLIPBOARD SYNC  (runs on BOTH PCs, so copy on either side reaches the other)
+        //  CLIPBOARD SYNC
         // =====================================================================
 
         private void ClipboardWatchLoop()
@@ -500,13 +1025,11 @@ namespace BNet.RemoteDesktop.Repositories
                     }
                     catch
                     {
-                        // clipboard busy: keep the force request (if any) and retry on the next tick
                         continue;
                     }
                     _forceClipboardSend = false;
                     string fileSig = files != null ? string.Join("|", files) : "";
 
-                    // right after connecting: remember what is already on the clipboard, don't send it
                     if (_clipBaseline && !force)
                     {
                         _clipBaseline = false;
@@ -521,7 +1044,7 @@ namespace BNet.RemoteDesktop.Repositories
                         if (!force && fileSig == _lastFileSig) continue;
                         _lastFileSig = fileSig;
                         _lastTextSig = "";
-                        AnnounceFiles(files); // list only; bytes are streamed when the other PC pastes
+                        AnnounceFiles(files);
                     }
                     else if (!string.IsNullOrEmpty(text))
                     {
@@ -533,20 +1056,17 @@ namespace BNet.RemoteDesktop.Repositories
                         }
                         else if (force)
                         {
-                            _forceClipboardSend = true; // send failed: retry on the next tick
+                            _forceClipboardSend = true;
                         }
                     }
                     else
                     {
-                        // clipboard holds something else (e.g. virtual files from the other PC): forget old signatures
-                        // so copying the same files/text again later is detected as a new copy
                         _lastFileSig = "";
                         _lastTextSig = "";
                     }
                 }
                 catch
                 {
-                    // clipboard busy / locked by another app: just try again on the next tick
                 }
             }
         }
@@ -573,18 +1093,21 @@ namespace BNet.RemoteDesktop.Repositories
             if (stream == null || _client == null || !_client.Connected) return false;
 
             byte[] bytes = Encoding.UTF8.GetBytes(text);
-            if (bytes.Length > MaxClipboardTextBytes) return true; // too big: nothing to retry
+            if (bytes.Length > MaxClipboardTextBytes) return true;
 
             try
             {
-                lock (stream)
+                byte[] packet;
+                using (var ms = new MemoryStream(5 + bytes.Length))
+                using (var w = new BinaryWriter(ms, Encoding.UTF8, true))
                 {
-                    var w = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
                     w.Write((byte)6);
                     w.Write(bytes.Length);
                     w.Write(bytes);
                     w.Flush();
+                    packet = ms.ToArray();
                 }
+                SendPacket(stream, packet);
                 return true;
             }
             catch { return false; }
@@ -592,7 +1115,6 @@ namespace BNet.RemoteDesktop.Repositories
 
         private void ApplyRemoteText(string text)
         {
-            // remember it first so our own watcher does not send it straight back
             _lastTextSig = text;
             _lastFileSig = "";
             RunOnUi(() =>
@@ -604,16 +1126,14 @@ namespace BNet.RemoteDesktop.Repositories
                         Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, text), true, 10, 50);
                         return;
                     }
-                    catch { Thread.Sleep(100); } // clipboard locked by another app: retry
+                    catch { Thread.Sleep(100); }
                 }
             });
         }
 
         // =====================================================================
-        //  VIRTUAL FILE CLIPBOARD  (copy here -> paste there, streamed on demand, nothing staged on disk)
+        //  VIRTUAL FILE CLIPBOARD
         // =====================================================================
-
-        // ---------- sender side: the files were copied on THIS PC ----------
 
         private void AnnounceFiles(string[] paths)
         {
@@ -645,7 +1165,7 @@ namespace BNet.RemoteDesktop.Repositories
                     {
                         _offers[id] = entries;
                         _offerOrder.Enqueue(id);
-                        while (_offerOrder.Count > 4) _offers.Remove(_offerOrder.Dequeue()); // keep the last few copies
+                        while (_offerOrder.Count > 4) _offers.Remove(_offerOrder.Dequeue());
                     }
 
                     byte[] payload;
@@ -665,14 +1185,17 @@ namespace BNet.RemoteDesktop.Repositories
                         payload = ms.ToArray();
                     }
 
-                    lock (stream)
+                    byte[] packet;
+                    using (var pktMs = new MemoryStream(5 + payload.Length))
+                    using (var w = new BinaryWriter(pktMs, Encoding.UTF8, true))
                     {
-                        var w = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
                         w.Write((byte)8);
                         w.Write(payload.Length);
                         w.Write(payload);
                         w.Flush();
+                        packet = pktMs.ToArray();
                     }
+                    SendPacket(stream, packet);
                 }
                 catch (Exception ex)
                 {
@@ -694,9 +1217,7 @@ namespace BNet.RemoteDesktop.Repositories
             catch { }
         }
 
-        // The other PC pastes: serve the requested byte range of an announced file.
-        // Files are addressed ONLY by (announceId, index) from our own list, never by a path from the peer.
-        private async Task ServeReadAsync(NetworkStream stream, int announceId, int index, long offset, int length, int reqId)
+        private async Task ServeReadAsync(Stream stream, int announceId, int index, long offset, int length, int reqId)
         {
             OfferEntry entry = null;
             lock (_offerLock)
@@ -733,7 +1254,7 @@ namespace BNet.RemoteDesktop.Repositories
                         if (last) break;
 
                         if (++burst % FileChunksPerYield == 0)
-                            await Task.Delay(1).ConfigureAwait(false); // let video frames / input in
+                            await Task.Delay(1).ConfigureAwait(false);
                     }
                 }
             }
@@ -743,23 +1264,24 @@ namespace BNet.RemoteDesktop.Repositories
             }
         }
 
-        private static void WriteReadResponse(NetworkStream stream, int reqId, int status, long offset, byte[] buf, int count, bool last)
+        private static void WriteReadResponse(Stream stream, int reqId, int status, long offset, byte[] buf, int count, bool last)
         {
-            lock (stream)
+            byte[] packet;
+            using (var ms = new MemoryStream(24 + (count > 0 ? count : 0)))
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, true))
             {
-                var w = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
                 w.Write((byte)10);
                 w.Write(reqId);
                 w.Write(status);
                 w.Write(offset);
                 w.Write(count);
                 w.Write((byte)(last ? 1 : 0));
-                if (count > 0) w.Write(buf, 0, count);
+                if (count > 0 && buf != null) w.Write(buf, 0, count);
                 w.Flush();
+                packet = ms.ToArray();
             }
+            SendPacket(stream, packet);
         }
-
-        // ---------- receiver side: the files were copied on the OTHER PC ----------
 
         private void HandleFileListAnnounce(byte[] payload)
         {
@@ -783,16 +1305,15 @@ namespace BNet.RemoteDesktop.Repositories
             var obj = new VirtualFileDataObject(this, id, list);
             RunOnClipboardSta(() =>
             {
-                _virtualClipObject = obj; // keep it alive while it is on the clipboard
+                _virtualClipObject = obj;
                 for (int attempt = 0; attempt < 10; attempt++)
                 {
                     if (ClipNative.OleSetClipboard(obj) == 0) return;
-                    Thread.Sleep(50); // clipboard busy
+                    Thread.Sleep(50);
                 }
             });
         }
 
-        /// <summary>Called by RemoteFileStream while the user pastes: fetch a byte range from the other PC (blocking).</summary>
         internal byte[] RequestRange(int announceId, int fileIndex, long offset, int length)
         {
             var stream = _netStream;
@@ -804,9 +1325,10 @@ namespace BNet.RemoteDesktop.Repositories
             _pending[id] = pr;
             try
             {
-                lock (stream)
+                byte[] packet;
+                using (var ms = new MemoryStream(25))
+                using (var w = new BinaryWriter(ms, Encoding.UTF8, true))
                 {
-                    var w = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
                     w.Write((byte)9);
                     w.Write(announceId);
                     w.Write(fileIndex);
@@ -814,7 +1336,9 @@ namespace BNet.RemoteDesktop.Repositories
                     w.Write(length);
                     w.Write(id);
                     w.Flush();
+                    packet = ms.ToArray();
                 }
+                SendPacket(stream, packet);
 
                 if (!pr.Done.Wait(TimeSpan.FromSeconds(StreamReadTimeoutSec))) throw new TimeoutException("Remote read timed out");
                 if (pr.Error) throw new IOException("Remote read failed");
@@ -826,15 +1350,13 @@ namespace BNet.RemoteDesktop.Repositories
             }
             finally
             {
-                PendingRead removed;
-                _pending.TryRemove(id, out removed);
+                _pending.TryRemove(id, out _);
             }
         }
 
         private void HandleReadResponse(int reqId, int status, long offset, byte[] data, bool last)
         {
-            PendingRead pr;
-            if (!_pending.TryGetValue(reqId, out pr)) return;
+            if (!_pending.TryGetValue(reqId, out PendingRead pr)) return;
 
             if (status != 0) { pr.Error = true; pr.Done.Set(); return; }
 
@@ -847,8 +1369,6 @@ namespace BNet.RemoteDesktop.Repositories
             if (last) pr.Done.Set();
         }
 
-        // A dedicated STA thread with its own message loop owns the virtual clipboard object.
-        // (Explorer calls into it during a paste; a long paste must never freeze the viewer window.)
         private void RunOnClipboardSta(Action action)
         {
             lock (_clipStaLock)
@@ -860,7 +1380,7 @@ namespace BNet.RemoteDesktop.Repositories
                     {
                         ClipNative.OleInitialize(IntPtr.Zero);
                         _clipInvoker = new System.Windows.Forms.Control();
-                        var handle = _clipInvoker.Handle; // force handle creation on this thread
+                        var handle = _clipInvoker.Handle;
                         ready.Set();
                         Application.Run();
                         ClipNative.OleUninitialize();
@@ -875,7 +1395,6 @@ namespace BNet.RemoteDesktop.Repositories
             try { _clipInvoker.BeginInvoke(action); } catch { }
         }
 
-        // Clipboard writes should happen on an STA thread: UI thread if we have one, else a short-lived STA thread.
         private void RunOnUi(Action action)
         {
             if (_ui != null) { _ui.Post(_ => action(), null); return; }

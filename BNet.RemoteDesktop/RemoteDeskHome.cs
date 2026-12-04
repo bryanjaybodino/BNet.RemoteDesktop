@@ -239,9 +239,9 @@ namespace BNet.RemoteDesktop
         private void OnStartHost(object sender, EventArgs e)
         {
             int port;
-            if (!int.TryParse(_txtHostPort.Text.Trim(), out port) || port < 1024 || port > 65535)
+            if (!int.TryParse(_txtHostPort.Text.Trim(), out port) || port < 1 || port > 65535)
             {
-                MessageBox.Show("Enter a valid port number (1024–65535).", "Invalid Port",
+                MessageBox.Show("Enter a valid port number (1–65535).", "Invalid Port",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -254,7 +254,8 @@ namespace BNet.RemoteDesktop
                 _engine.PeerConnected += OnHostGotViewer;
                 _engine.PeerDisconnected += OnHostViewerLeft;
                 _engine.Start();
-                PortManager.OpenFirewallPort(port, port.ToString());
+                if (port >= 1024)
+                    PortManager.OpenFirewallPort(port, port.ToString());
                 _btnStartHost.Enabled = false;
                 _btnStopHost.Enabled = true;
                 _txtHostPort.Enabled = false;
@@ -284,7 +285,8 @@ namespace BNet.RemoteDesktop
             _btnStartHost.Enabled = true;
             _btnStopHost.Enabled = false;
             _txtHostPort.Enabled = true;
-            PortManager.CloseFirewallPort(port.ToString());
+            if (port >= 1024)
+                PortManager.CloseFirewallPort(port.ToString());
             SetHostStatus("Hosting stopped.", Color.FromArgb(110, 110, 110));
         }
 
@@ -313,6 +315,12 @@ namespace BNet.RemoteDesktop
         private async void OnConnectAndView(object sender, EventArgs e)
         {
             string hostIp = _txtTargetIp.Text.Trim();
+            if (hostIp.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                hostIp = hostIp.Substring(8);
+            else if (hostIp.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                hostIp = hostIp.Substring(7);
+            hostIp = hostIp.Trim('/');
+
             if (string.IsNullOrEmpty(hostIp))
             {
                 MessageBox.Show("Enter the host's IP address.", "Missing IP",
@@ -321,7 +329,7 @@ namespace BNet.RemoteDesktop
             }
 
             int port;
-            if (!int.TryParse(_txtTargetPort.Text.Trim(), out port) || port < 1024 || port > 65535)
+            if (!int.TryParse(_txtTargetPort.Text.Trim(), out port) || port < 1 || port > 65535)
             {
                 MessageBox.Show("Enter a valid port number.", "Invalid Port",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -332,7 +340,8 @@ namespace BNet.RemoteDesktop
             SetConnStatus("Connecting to " + hostIp + ":" + port + " …",
                 Color.FromArgb(255, 167, 38));
 
-            int viewerListenPort = port + 1;
+            // Keep local viewer listener on a non-privileged port so target port 80 does not force port 81
+            int viewerListenPort = (port < 1024 || port >= 65534) ? 7892 : port + 1;
             try
             {
                 if (_engine != null) { _engine.Stop(); _engine = null; }
@@ -343,8 +352,10 @@ namespace BNet.RemoteDesktop
                 bool ok = await _engine.ConnectAsync(hostIp, port);
                 if (!ok)
                 {
+                    string connErr = _engine.LastError;
                     _engine.Stop(); _engine = null;
-                    SetConnStatus("Connection failed. Is the host running and the IP correct?",
+                    SetConnStatus("Connection failed. Is the host running and the IP correct?"
+                        + (string.IsNullOrEmpty(connErr) ? "" : "\n" + connErr),
                         Color.FromArgb(239, 83, 80));
                     _btnConnect.Enabled = true;
                     return;
@@ -373,6 +384,7 @@ namespace BNet.RemoteDesktop
             this.Hide();
 
             var viewer = new RemoteDeskViewer(_engine);
+            viewer.WindowState = FormWindowState.Normal;
             viewer.FormClosed += (s, a) =>
             {
                 _engine?.Stop();

@@ -7,6 +7,7 @@ using System.Data;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -25,11 +26,12 @@ namespace BNet.RemoteDesktop
         private int _fps;
 
         private LowLevelKeyboardHook _hook;
-        // Keys currently held down on the host (sent by us, not yet released).
         private readonly HashSet<ushort> _heldKeys = new HashSet<ushort>();
         private bool _screenSelectorReady = false;
         private int _selectedScreenIdx = 0;
         private FileTransferForm _fileTransferForm;
+
+        private Image _pendingImage;
 
         public RemoteDeskViewer(PeerHttpEngine engine)
         {
@@ -37,6 +39,8 @@ namespace BNet.RemoteDesktop
             _engine = engine;
 
             InitializeComponent();
+            this.DoubleBuffered = true;
+            this.WindowState = FormWindowState.Maximized;
             BuildFunctionKeyMenu();
 
             _toolbar.Visible = false;
@@ -45,7 +49,6 @@ namespace BNet.RemoteDesktop
             this.BackColor = Color.White;
             this.Paint += (s, e) => e.Graphics.Clear(Color.White);
 
-            // Drag and Drop support for multi-files and folders
             this.AllowDrop = true;
             _screen.AllowDrop = true;
             _screen.DragEnter += (s, e) => {
@@ -60,17 +63,14 @@ namespace BNet.RemoteDesktop
                     var sc = new System.Collections.Specialized.StringCollection();
                     foreach (string f in files) sc.Add(f);
 
-                    // The files are offered to the remote PC's clipboard; press Ctrl+V there to paste (streamed on demand).
                     bool offered = _engine.OfferFilesToPeer(sc);
                     SetStatus(offered ? "Files ready on the remote clipboard - press Ctrl+V on the remote PC." : "Not connected.");
                 }
             };
 
-            // NOTE: the clipboard watcher (files, folders and text, both directions) now lives in
-            // PeerHttpEngine, so it works on the host PC too. Nothing to do here.
-
             this.Shown += async (s, e) =>
             {
+                this.WindowState = FormWindowState.Maximized;
                 _toolbar.Visible = true;
                 _screen.Visible = true;
 
@@ -78,14 +78,15 @@ namespace BNet.RemoteDesktop
                     _menuSendKeys.Show(_btnSendKeys, new Point(0, _btnSendKeys.Height));
                 _btnFiles.Click += OnFilesClick;
 
+                EnableDoubleBuffering(_screen);
                 _screen.GetType()
-                       .GetMethod("SetStyle", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-                       ?.Invoke(_screen, new object[] { ControlStyles.Selectable, true });
+                       .GetMethod("SetStyle", BindingFlags.Instance | BindingFlags.NonPublic)
+                       ?.Invoke(_screen, new object[] { ControlStyles.Selectable | ControlStyles.AllPaintingInWmPaint, true });
 
                 string peerName = _engine.PeerInfo?.MachineName ?? "Remote";
                 this.Text = "RemoteDesk  —  Controlling: " + peerName;
 
-                _engine.FrameReceived += OnFrameReceived;
+                _engine.FrameImageReceived += OnFrameImage;
                 _engine.PeerDisconnected += OnPeerDisconnected;
                 _engine.StartViewing();
 
@@ -101,12 +102,24 @@ namespace BNet.RemoteDesktop
                 _hook.KeyIntercepted += OnLowLevelKey;
                 _hook.Install();
 
-                // Never leave a key stuck down on the host when we lose focus.
                 this.Deactivate += (ss, ee) => ReleaseAllKeys();
                 _screen.LostFocus += (ss, ee) => ReleaseAllKeys();
 
                 this.Refresh();
             };
+        }
+
+        private static void EnableDoubleBuffering(Control ctrl)
+        {
+            if (ctrl == null) return;
+            try
+            {
+                PropertyInfo pi = ctrl.GetType().GetProperty(
+                    "DoubleBuffered",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                pi?.SetValue(ctrl, true, null);
+            }
+            catch { }
         }
 
         private async System.Threading.Tasks.Task PopulateScreenSelectorAsync()
@@ -180,12 +193,6 @@ namespace BNet.RemoteDesktop
             AddMenuSep();
         }
 
-        /// <summary>
-        /// Called by the low-level hook for EVERY key while the viewer is focused
-        /// (arrows, Alt+Tab, Win+*, F-keys, numpad...). Modifiers are forwarded as
-        /// their own events, so the host sees the exact same key sequence.
-        /// Returning true swallows the key locally.
-        /// </summary>
         private bool OnLowLevelKey(ushort vk, bool extended, bool down,
                                    bool ctrl, bool alt, bool shift)
         {
@@ -197,8 +204,6 @@ namespace BNet.RemoteDesktop
             }
             else
             {
-                // Key-up for something we never sent down (e.g. the Alt of an
-                // Alt+Tab that brought us back here) → let Windows have it.
                 if (!_heldKeys.Remove(vk)) return false;
             }
 
@@ -223,11 +228,6 @@ namespace BNet.RemoteDesktop
                 Send(new RemoteInputEvent { Type = "keyup", VirtualKey = vk });
         }
 
-        /// <summary>
-        /// Fallback used only if the low-level hook could not be installed:
-        /// claim navigation keys that WinForms would otherwise eat for focus
-        /// traversal (arrows, Tab, Esc...), so they still reach the host.
-        /// </summary>
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if ((_hook == null || !_hook.IsInstalled) && _screen != null && _screen.Focused)
@@ -257,6 +257,45 @@ namespace BNet.RemoteDesktop
                 }
             }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void OnFrameImage(Bitmap img)
+        {
+            if (_disposed) { img.Dispose(); return; }
+
+            _frameCount++;
+            var now = DateTime.UtcNow;
+            if ((now - _fpsTimer).TotalSeconds >= 1.0)
+            {
+                _fps = _frameCount;
+                _frameCount = 0;
+                _fpsTimer = now;
+            }
+
+            Image replaced = System.Threading.Interlocked.Exchange(ref _pendingImage, img);
+            if (replaced != null) { replaced.Dispose(); return; }
+
+            try
+            {
+                if (!_screen.IsDisposed && _screen.IsHandleCreated)
+                    _screen.BeginInvoke(new Action(ApplyPendingImage));
+                else
+                {
+                    var lost = System.Threading.Interlocked.Exchange(ref _pendingImage, null);
+                    lost?.Dispose();
+                }
+            }
+            catch
+            {
+                var lost = System.Threading.Interlocked.Exchange(ref _pendingImage, null);
+                lost?.Dispose();
+            }
+        }
+
+        private void ApplyPendingImage()
+        {
+            Image img = System.Threading.Interlocked.Exchange(ref _pendingImage, null);
+            if (img != null) SwapImage(img);
         }
 
         private void OnFrameReceived(byte[] jpeg)
@@ -388,7 +427,7 @@ namespace BNet.RemoteDesktop
         {
             e.SuppressKeyPress = true;
             e.Handled = true;
-            if (_hook != null && _hook.IsInstalled) return; // hook already forwarded it
+            if (_hook != null && _hook.IsInstalled) return;
             Send(MakeKeyEvent("keydown", e));
         }
 
@@ -462,9 +501,12 @@ namespace BNet.RemoteDesktop
             _hook?.Uninstall();
             _hook = null;
 
-            _engine.FrameReceived -= OnFrameReceived;
+            _engine.FrameImageReceived -= OnFrameImage;
             _engine.PeerDisconnected -= OnPeerDisconnected;
             _engine.StopViewing();
+
+            var pending = System.Threading.Interlocked.Exchange(ref _pendingImage, null);
+            pending?.Dispose();
 
             _screen.Image = null;
             _currentImage?.Dispose();
