@@ -294,6 +294,15 @@ namespace BNet.RemoteDesktop.Repositories
                 PeerInfo = Json.Deserialize<PeerInfo>(peerInfoJson);
 
                 _clipBaseline = true;
+                Interlocked.Exchange(ref _framesInFlight, 0);
+                _peerSendsAcks = false;
+                _needKeyframe = true;
+                _imageScale = 1.00;
+                _smoothedAckMs = 40.0;
+                _goodAckStreak = 0;
+                _badAckStreak = 0;
+                while (_sentTicks.TryDequeue(out _)) { }
+                _jpegQuality = MaxJpegQuality;
                 PeerConnected?.Invoke(PeerInfo);
 
                 Task.Run(() => StartPacketReadLoop(reader, _netStream));
@@ -504,6 +513,7 @@ namespace BNet.RemoteDesktop.Repositories
                     screens = await ScreenCaptured.TakeScreenshot(false, _selectedScreenIndex).ConfigureAwait(false);
                     if (screens == null || screens.Count == 0 || screens[0] == null)
                     {
+                        _needKeyframe = true;
                         await Task.Delay(30, ct);
                         continue;
                     }
@@ -929,7 +939,12 @@ namespace BNet.RemoteDesktop.Repositories
             }
         }
 
-        public void StartViewing() => _viewing = true;
+        public void StartViewing()
+        {
+            _viewing = true;
+            _needKeyframe = true;
+            PublishCanvas();
+        }
         public void StopViewing() => _viewing = false;
 
         private static void RemapToPhysical(RemoteInputEvent ev)

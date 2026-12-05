@@ -37,6 +37,8 @@ namespace BNet.RemoteDesktop
         {
             if (engine == null) throw new ArgumentNullException(nameof(engine));
             _engine = engine;
+            _engine.FrameImageReceived += OnFrameImage;
+            _engine.PeerDisconnected += OnPeerDisconnected;
 
             InitializeComponent();
             this.DoubleBuffered = true;
@@ -74,21 +76,26 @@ namespace BNet.RemoteDesktop
                 _toolbar.Visible = true;
                 _screen.Visible = true;
 
-                _btnSendKeys.Click += (ss, ee) =>
-                    _menuSendKeys.Show(_btnSendKeys, new Point(0, _btnSendKeys.Height));
-                _btnFiles.Click += OnFilesClick;
-
                 EnableDoubleBuffering(_screen);
                 _screen.GetType()
                        .GetMethod("SetStyle", BindingFlags.Instance | BindingFlags.NonPublic)
                        ?.Invoke(_screen, new object[] { ControlStyles.Selectable | ControlStyles.AllPaintingInWmPaint, true });
 
+                var _ = _screen.Handle;
+
+                _btnSendKeys.Click += (ss, ee) =>
+                    _menuSendKeys.Show(_btnSendKeys, new Point(0, _btnSendKeys.Height));
+                _btnFiles.Click += OnFilesClick;
+
                 string peerName = _engine.PeerInfo?.MachineName ?? "Remote";
                 this.Text = "RemoteDesk  —  Controlling: " + peerName;
 
-                _engine.FrameImageReceived += OnFrameImage;
-                _engine.PeerDisconnected += OnPeerDisconnected;
                 _engine.StartViewing();
+
+                if (!_screen.IsDisposed && _screen.IsHandleCreated && System.Threading.Volatile.Read(ref _pendingImage) != null)
+                {
+                    try { _screen.BeginInvoke(new Action(ApplyPendingImage)); } catch { }
+                }
 
                 _screen.Focus();
 
@@ -273,22 +280,15 @@ namespace BNet.RemoteDesktop
             }
 
             Image replaced = System.Threading.Interlocked.Exchange(ref _pendingImage, img);
-            if (replaced != null) { replaced.Dispose(); return; }
+            replaced?.Dispose();
 
             try
             {
                 if (!_screen.IsDisposed && _screen.IsHandleCreated)
                     _screen.BeginInvoke(new Action(ApplyPendingImage));
-                else
-                {
-                    var lost = System.Threading.Interlocked.Exchange(ref _pendingImage, null);
-                    lost?.Dispose();
-                }
             }
             catch
             {
-                var lost = System.Threading.Interlocked.Exchange(ref _pendingImage, null);
-                lost?.Dispose();
             }
         }
 
@@ -331,6 +331,7 @@ namespace BNet.RemoteDesktop
             Image old = _currentImage;
             _currentImage = newImg;
             _screen.Image = newImg;
+            _screen.Invalidate();
             old?.Dispose();
 
             _lblInfo.Text = newImg.Width + " x " + newImg.Height
