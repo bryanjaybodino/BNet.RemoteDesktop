@@ -54,6 +54,11 @@ namespace BNet.RemoteDesktop.Repositories
         private const int IdleDelayMs = 20;
         private const long MinJpegQuality = 25L;
         private const long MaxJpegQuality = 70L;
+
+        // ---- LAN mode: same-network peers keep full resolution and high JPEG quality (sharp text) ----
+        private const long LanMinJpegQuality = 75L;
+        private const long LanMaxJpegQuality = 92L;
+        private volatile bool _lanPeer;
         private volatile bool _needKeyframe = true;
         private readonly ConcurrentQueue<long> _sentTicks = new ConcurrentQueue<long>();
         private double _baseAckMs = 100000;
@@ -229,7 +234,8 @@ namespace BNet.RemoteDesktop.Repositories
                 _goodAckStreak = 0;
                 _badAckStreak = 0;
                 while (_sentTicks.TryDequeue(out _)) { }
-                _jpegQuality = MaxJpegQuality;
+                _lanPeer = IsLanPeer(_client);
+                _jpegQuality = _lanPeer ? LanMaxJpegQuality : MaxJpegQuality;
                 PeerConnected?.Invoke(PeerInfo);
 
                 await StartPacketReadLoop(reader, stream);
@@ -302,7 +308,8 @@ namespace BNet.RemoteDesktop.Repositories
                 _goodAckStreak = 0;
                 _badAckStreak = 0;
                 while (_sentTicks.TryDequeue(out _)) { }
-                _jpegQuality = MaxJpegQuality;
+                _lanPeer = IsLanPeer(_client);
+                _jpegQuality = _lanPeer ? LanMaxJpegQuality : MaxJpegQuality;
                 PeerConnected?.Invoke(PeerInfo);
 
                 Task.Run(() => StartPacketReadLoop(reader, _netStream));
@@ -617,6 +624,32 @@ namespace BNet.RemoteDesktop.Repositories
             tracker.Dispose();
         }
 
+        private static bool IsLanPeer(TcpClient client)
+        {
+            try
+            {
+                var ip = (client?.Client?.RemoteEndPoint as IPEndPoint)?.Address;
+                if (ip == null) return false;
+                if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+                if (IPAddress.IsLoopback(ip)) return true;
+
+                if (ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    byte[] b = ip.GetAddressBytes();
+                    if (b[0] == 10) return true;                              // 10.0.0.0/8
+                    if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true; // 172.16.0.0/12
+                    if (b[0] == 192 && b[1] == 168) return true;              // 192.168.0.0/16
+                    if (b[0] == 169 && b[1] == 254) return true;              // link-local
+                    return false;                                             // incl. Tailscale 100.64.0.0/10
+                }
+
+                if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+                    return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal;
+            }
+            catch { }
+            return false;
+        }
+
         private void AdaptQualityAndScale(double ackMs)
         {
             if (ackMs < _baseAckMs) _baseAckMs = ackMs;
@@ -627,7 +660,20 @@ namespace BNet.RemoteDesktop.Repositories
             long q = _jpegQuality;
             if (ackMs > _baseAckMs + 120) q -= 5;
             else if (ackMs < _baseAckMs + 35) q += 2;
-            _jpegQuality = Math.Max(MinJpegQuality, Math.Min(MaxJpegQuality, q));
+            long minQ = _lanPeer ? LanMinJpegQuality : MinJpegQuality;
+            long maxQ = _lanPeer ? LanMaxJpegQuality : MaxJpegQuality;
+            _jpegQuality = Math.Max(minQ, Math.Min(maxQ, q));
+
+            if (_lanPeer)
+            {
+                // On a local network never shrink the picture; only quality may adapt a little.
+                if (Math.Abs(_imageScale - 1.0) > 0.001)
+                {
+                    _imageScale = 1.00;
+                    _needKeyframe = true;
+                }
+                return;
+            }
 
             double oldScale = _imageScale;
             if (_smoothedAckMs > 260 || Volatile.Read(ref _framesInFlight) >= MaxFramesInFlight)

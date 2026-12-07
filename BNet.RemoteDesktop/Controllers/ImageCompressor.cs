@@ -80,9 +80,9 @@ namespace BNet.RemoteDesktop.Controllers
             var destination = new Bitmap(width, height, PixelFormat.Format24bppRgb);
             using (Graphics g = Graphics.FromImage(destination))
             {
-                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
                 g.SmoothingMode = SmoothingMode.None;
-                g.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
                 g.CompositingQuality = CompositingQuality.HighSpeed;
                 g.DrawImage(source, 0, 0, width, height);
             }
