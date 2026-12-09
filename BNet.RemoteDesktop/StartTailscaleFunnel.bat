@@ -17,19 +17,13 @@ if '%errorlevel%' NEQ '0' (
     CD /D "%~dp0"
 
 :: --- Your Script Starts Here ---
-title Tailscale Funnel (RemoteDesk TCP 7891)
+title Tailscale TCP Funnel
 tailscale up --unattended
-
-:: Clear the old HTTP-style funnel (funnel --bg 7891), it conflicts with the TCP one
-tailscale serve reset
-
-:: Public TCP: Funnel terminates TLS on 443 and forwards raw TCP to local port 7891
-tailscale funnel --bg --tls-terminated-tcp=443 tcp://localhost:7891
-
-echo.
-tailscale funnel status
-echo.
-echo Tunnel started! In the viewer use:
-echo   Host: desktop-2ifih6j.tailaca09a.ts.net
-echo   Port: 443
+tailscale funnel --bg --tls-terminated-tcp=10000 tcp://localhost:7891
+if errorlevel 1 (
+    echo Failed to start the funnel.
+) else (
+    echo TCP funnel started!
+    tailscale funnel status
+)
 pause
