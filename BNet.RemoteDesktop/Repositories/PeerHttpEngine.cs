@@ -195,6 +195,13 @@ namespace BNet.RemoteDesktop.Repositories
                 try
                 {
                     var tcpClient = await _tcpListener.AcceptTcpClientAsync();
+
+                    // A previous connection that is already dead must not block a new one.
+                    if (_client != null && !_client.Connected)
+                    {
+                        TriggerDisconnect();
+                    }
+
                     if (_client != null)
                     {
                         tcpClient.Close();
@@ -203,6 +210,7 @@ namespace BNet.RemoteDesktop.Repositories
 
                     _client = tcpClient;
                     _client.NoDelay = true;
+                    try { _client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
                     _netStream = _client.GetStream();
 
                     Task.Run(() => HandleHostHandshakeAndReadLoop(_netStream));
@@ -514,7 +522,12 @@ namespace BNet.RemoteDesktop.Repositories
                             await Task.Delay(2, ct);
                             waited += 2;
                         }
-                        if (waited >= AckWaitTimeoutMs) Interlocked.Exchange(ref _framesInFlight, 0);
+                        if (waited >= AckWaitTimeoutMs)
+                        {
+                            // Link stalled: drop stale bookkeeping together so counter and timestamps stay in sync.
+                            while (_sentTicks.TryDequeue(out _)) { }
+                            Interlocked.Exchange(ref _framesInFlight, 0);
+                        }
                     }
 
                     screens = await ScreenCaptured.TakeScreenshot(false, _selectedScreenIndex).ConfigureAwait(false);
@@ -551,16 +564,12 @@ namespace BNet.RemoteDesktop.Repositories
                     {
                         using (var ms = await compressor.CompressImage(bmp, activeQuality, activeScale).ConfigureAwait(false))
                         {
-                            byte[] raw = ms.ToArray();
-                            using (var pktMs = new MemoryStream(5 + raw.Length))
-                            using (var writer = new BinaryWriter(pktMs, Encoding.UTF8, true))
-                            {
-                                writer.Write((byte)1);
-                                writer.Write(raw.Length);
-                                writer.Write(raw);
-                                writer.Flush();
-                                packet = pktMs.ToArray();
-                            }
+                            // Same wire format as before: [1][int length][jpeg bytes], built with a single copy.
+                            int jpegLen = (int)ms.Length;
+                            packet = new byte[5 + jpegLen];
+                            packet[0] = 1;
+                            Buffer.BlockCopy(BitConverter.GetBytes(jpegLen), 0, packet, 1, 4);
+                            Buffer.BlockCopy(ms.GetBuffer(), 0, packet, 5, jpegLen);
                         }
                     }
                     else
@@ -606,9 +615,21 @@ namespace BNet.RemoteDesktop.Repositories
                         }
                     }
 
-                    SendPacket(sendStream, packet);
+                    // Register the frame BEFORE sending: on a fast LAN the ack can arrive before SendPacket returns,
+                    // which previously leaked in-flight slots and desynchronised the ack timing.
                     _sentTicks.Enqueue(System.Diagnostics.Stopwatch.GetTimestamp());
                     Interlocked.Increment(ref _framesInFlight);
+                    try
+                    {
+                        SendPacket(sendStream, packet);
+                    }
+                    catch
+                    {
+                        _sentTicks.TryDequeue(out _);
+                        if (Interlocked.Decrement(ref _framesInFlight) < 0)
+                            Interlocked.Exchange(ref _framesInFlight, 0);
+                        throw;
+                    }
 
                     await Task.Delay(ActiveDelayMs, ct);
                 }
@@ -656,6 +677,14 @@ namespace BNet.RemoteDesktop.Repositories
             _baseAckMs += 0.2;
 
             _smoothedAckMs = (_smoothedAckMs * 0.75) + (ackMs * 0.25);
+
+            // Very low, stable latency means a direct local path (e.g. Tailscale 100.x between two laptops on one LAN).
+            if (!_lanPeer && _baseAckMs < 12.0 && _smoothedAckMs < 30.0)
+            {
+                _lanPeer = true;
+                _imageScale = 1.00;
+                _needKeyframe = true;
+            }
 
             long q = _jpegQuality;
             if (ackMs > _baseAckMs + 120) q -= 5;
@@ -709,7 +738,6 @@ namespace BNet.RemoteDesktop.Repositories
             if (Math.Abs(_imageScale - oldScale) > 0.001)
                 _needKeyframe = true;
         }
-
         private static void SendFrameAck(Stream stream)
         {
             try
